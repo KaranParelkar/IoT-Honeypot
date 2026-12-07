@@ -1,0 +1,583 @@
+# =============================================================================
+# IoT Honeypot - detection rules (Team Daemon / Sequretek Labs)
+#
+# These rules are data: change them, restart the api container, done. Each rule
+# is evaluated against every normalized decoy event in the ingest path, and a
+# match is written to the `detections` table, pushed to the dashboard and
+# included in the EDR feed (/api/edr/detections).
+#
+# Schema
+#   id          stable rule id, IOT-<family><n>. Never reuse an id.
+#   name        short title shown on the dashboard.
+#   description what the attacker did and why it matters.
+#   severity    low | medium | high | critical
+#   score       0-99, the value reported to EDR (max of event and rule score).
+#   decoys      optional allow-list: cowrie, opencanary, camera, switch, router,
+#               conpot, mosquitto
+#   tags        free-form labels for filtering/export
+#   mitre       ATT&CK technique ids
+#   response    operator guidance, surfaced in the EDR record
+#   match       every populated key must match (AND). `any_of` is an OR group.
+#               keys: event_type, decoy, service, proto, severity, dst_port,
+#                     min_score, max_score, message_regex, command_regex,
+#                     username_regex, password_regex
+#               event_type/decoy/service take '*' and '?' globs anywhere:
+#               `login.*`, `*.login_attempt` and `*.login_*` all match.
+#               The file is hot-reloaded from disk (no restart needed).
+#   threshold   optional: count matches inside window_s seconds for one group
+#               key (group_by: src_ip | decoy | username). Fires on crossing.
+#
+# Regexes are case-insensitive and use Python syntax. Keep them anchored and
+# specific: a rule that fires on everything trains the operator to ignore it.
+# =============================================================================
+version: 1
+
+rules:
+  # ---------------------------------------------------------------------------
+  # 0xxx - network behaviour, any decoy
+  # ---------------------------------------------------------------------------
+  - id: IOT-0001
+    name: Recon sweep against multiple decoy services
+    description: >-
+      One source touched the deception network at scanner speed. Automated
+      reconnaissance (nmap/masscan/mirai loader) precedes every IoT intrusion.
+    severity: medium
+    score: 55
+    tags: [recon, scanning, automated]
+    mitre: [T1046]
+    response:
+      - Keep the source under observation; it will usually return with credentials.
+      - Add the source to the perimeter deny list after the second sweep.
+    match:
+      min_score: 0
+    threshold:
+      count: 12
+      window_s: 120
+      group_by: src_ip
+
+  - id: IOT-0002
+    name: Sustained high-volume probing
+    description: >-
+      More than 40 events in five minutes from a single address. This is a
+      worm/loader pattern rather than a human operator.
+    severity: high
+    score: 72
+    tags: [recon, high-volume, botnet]
+    mitre: [T1046, T1595]
+    response:
+      - Treat as hostile automation; rate-limit or block at the lab gateway.
+    match:
+      min_score: 5
+    threshold:
+      count: 40
+      window_s: 300
+      group_by: src_ip
+
+  - id: IOT-0003
+    name: Credential brute force
+    description: >-
+      Eight authentication failures from one source inside two minutes: either
+      a dictionary attack or a Mirai-style credential list replay.
+    severity: high
+    score: 78
+    tags: [credential-access, bruteforce]
+    mitre: [T1110.001, T1110.003]
+    response:
+      - Confirm the targeted decoy and block the source.
+      - Check whether the same source reached login.success on another decoy.
+    match:
+      any_of:
+        - event_type: login.failed
+        - event_type: "*.login_failed"
+    threshold:
+      count: 8
+      window_s: 120
+      group_by: src_ip
+
+  - id: IOT-0004
+    name: Background scanner noise
+    description: >-
+      Five bare connections from one source with no follow-up. Informational:
+      this is scanner/loader noise, not an intrusion attempt. Rate-limited so
+      it cannot flood the flag list.
+    severity: low
+    score: 15
+    tags: [scanner, noise, informational]
+    mitre: [T1595.001]
+    response:
+      - No action required. Keep for volumetric reporting only.
+    match:
+      any_of:
+        - event_type: session.connect
+        - event_type: mqtt.connect
+      max_score: 30
+    threshold:
+      count: 5
+      window_s: 300
+      group_by: src_ip
+
+  # ---------------------------------------------------------------------------
+  # 11xx - IP cameras / NVRs
+  # ---------------------------------------------------------------------------
+  - id: IOT-1101
+    name: Camera admin login with vendor default credential
+    description: >-
+      A login submitted to a camera/NVR web interface using a known vendor
+      default pair (admin/admin, root/vizxv, admin/888888, ...).
+    severity: critical
+    score: 92
+    tags: [credential-access, camera, default-credential, iot]
+    mitre: [T1078.001, T1110.001]
+    response:
+      - Assume the credential is now known to the attacker; rotate all lab defaults.
+      - Hunt for the same source against other camera decoys.
+    decoys: [opencanary, camera, cowrie]
+    match:
+      any_of:
+        - event_type: "*.login_attempt"
+        - event_type: http.login
+        - event_type: login.failed
+        - event_type: login.success
+      username_regex: '^(admin|root|support|user|guest|operator|supervisor|admin1)$'
+      password_regex: '^(admin|12345|123456|888888|vizxv|xc3511|root|support|password|admin123|12345678|default|ipcam)$'
+
+  - id: IOT-1102
+    name: Unauthenticated RTSP stream probe
+    description: >-
+      RTSP OPTIONS/DESCRIBE against the camera. Attackers use it to confirm a
+      live feed and to fingerprint the vendor before a credential attack.
+    severity: medium
+    score: 58
+    tags: [camera, rtsp, discovery]
+    mitre: [T1595.002, T1125]
+    response:
+      - Correlate with an HTTP login attempt from the same source.
+    decoys: [camera]
+    match:
+      event_type: "rtsp.*"
+
+  - id: IOT-1103
+    name: Camera web path traversal or command injection
+    description: >-
+      Encoded traversal or shell metacharacters in a camera HTTP request. Real
+      Hikvision/Dahua/Axis firmware has had several such RCEs.
+    severity: critical
+    score: 94
+    tags: [exploitation, camera, rce-attempt, web]
+    mitre: [T1190, T1006]
+    response:
+      - Capture the full request; this is exploit traffic worth analysis.
+      - Verify the decoy never executed anything (it cannot, it is Python).
+    decoys: [opencanary, camera]
+    match:
+      any_of:
+        - message_regex: '(\.\./|%2e%2e|%252e|/etc/passwd|\$\(|`|\|\s*sh\b|;\s*sh\b)'
+        - message_regex: '(/cgi-bin/|/system/|/onvif/|/ISAPI/|/SDK/webLanguage)'
+
+  - id: IOT-1104
+    name: Camera firmware upload attempt
+    description: >-
+      POST to a firmware/upgrade endpoint or a multipart body carrying a .bin.
+      This is the standard persistence route on cheap cameras.
+    severity: high
+    score: 88
+    tags: [persistence, camera, firmware]
+    mitre: [T1542.001, T1608]
+    response:
+      - Treat the upload body as untrusted malware; it is hashed, never executed.
+    decoys: [opencanary, camera]
+    match:
+      message_regex: '(firmware|upgrade|\.bin\b|multipart/form-data.*octet-stream)'
+
+  - id: IOT-1105
+    name: NVR shell credential accepted
+    description: >-
+      Cowrie accepted a username/password on the camera gateway. The attacker
+      now has an interactive shell on a believable device.
+    severity: critical
+    score: 99
+    tags: [credential-access, initial-access, camera, shell]
+    mitre: [T1078.001, T1059.004]
+    response:
+      - Replay the session; every command is recorded.
+      - Extract any payload URL/hash into the IOC list.
+    decoys: [cowrie]
+    match:
+      event_type: login.success
+
+  - id: IOT-1106
+    name: SSH credential spraying on the NVR
+    description: >-
+      Failed SSH login with an IoT default username. Volume is handled by
+      IOT-0003; this rule records the credential pair itself.
+    severity: medium
+    score: 52
+    tags: [credential-access, ssh, camera]
+    mitre: [T1110.003]
+    response:
+      - Add captured pairs to the credential watch list.
+    decoys: [cowrie]
+    match:
+      event_type: login.failed
+      username_regex: '^(admin|root|support|user|pi|ubnt|guest|operator|default)$'
+
+  - id: IOT-1107
+    name: Camera RTSP stream opened
+    description: >-
+      RTSP SETUP/PLAY against the camera. OPTIONS/DESCRIBE is discovery, SETUP
+      means the attacker is actually pulling the live video feed.
+    severity: high
+    score: 84
+    tags: [camera, rtsp, collection, video]
+    mitre: [T1125]
+    response:
+      - Treat the feed as compromised; rotate camera credentials and check DVR retention.
+    decoys: [camera]
+    match:
+      any_of:
+        - event_type: rtsp.setup
+        - event_type: rtsp.play
+
+  # ---------------------------------------------------------------------------
+  # 12xx - switches and routers
+  # ---------------------------------------------------------------------------
+  - id: IOT-1201
+    name: Router or switch admin login attempt
+    description: >-
+      Credentials submitted to the managed-switch or branch-router web UI.
+      Default admin/admin on network gear is the fastest route to the whole VLAN.
+    severity: high
+    score: 85
+    tags: [credential-access, network-device, router, switch]
+    mitre: [T1078.001, T1110.001]
+    response:
+      - Check the source against the engineering workstation inventory.
+      - If not an operator, block and review neighbouring devices.
+    decoys: [switch, router]
+    match:
+      event_type: http.login
+
+  - id: IOT-1202
+    name: SNMP default community string
+    description: >-
+      SNMP GetRequest with 'public'/'private'. This leaks interface tables and
+      often the running configuration of a switch.
+    severity: medium
+    score: 60
+    tags: [discovery, network-device, snmp, misconfiguration]
+    mitre: [T1046, T1602.001]
+    response:
+      - Verify no lab device still ships a default community string.
+    decoys: [conpot, switch]
+    match:
+      service: snmp
+      message_regex: '(public|private)'
+
+  - id: IOT-1203
+    name: Device configuration download attempt
+    description: >-
+      Request for a config backup / running-config. Attackers use it to harvest
+      VPN keys, SNMP communities and local accounts in one file.
+    severity: high
+    score: 86
+    tags: [collection, network-device, config-theft]
+    mitre: [T1552, T1602]
+    response:
+      - Rotate any secret that a real device would have stored in that config.
+    decoys: [switch, router, opencanary]
+    match:
+      any_of:
+        - message_regex: '(/backup|\.cfg\b|\.conf\b|running-config|startup-config|config\.bin)'
+        - command_regex: '(show\s+running-config|copy\s+running-config|write\s+memory)'
+
+  - id: IOT-1204
+    name: Interactive CLI command on network device
+    description: >-
+      A command was typed into the switch/router telnet CLI. The decoy records
+      every line, so this is a full attacker transcript.
+    severity: high
+    score: 80
+    tags: [execution, network-device, telnet, interactive]
+    mitre: [T1059, T1078]
+    response:
+      - Read the transcript on the Replay page for intent and next hops.
+    decoys: [switch, router]
+    match:
+      event_type: telnet.command
+
+  - id: IOT-1205
+    name: Privileged-mode escalation on network device
+    description: >-
+      'enable', 'configure terminal' or 'conf t' entered on the CLI: the
+      attacker is moving from view-only to device reconfiguration.
+    severity: critical
+    score: 93
+    tags: [privilege-escalation, network-device, cli]
+    mitre: [T1548, T1059]
+    response:
+      - Treat as a configuration takeover attempt; isolate the VLAN segment.
+    decoys: [switch, router]
+    match:
+      command_regex: '^\s*(enable|conf\s+t|configure\s+terminal|system-view)\b'
+
+  - id: IOT-1206
+    name: Telnet login failure on network device
+    description: >-
+      Wrong credentials on the switch/router telnet service; often the second
+      stage after an SNMP community leak.
+    severity: medium
+    score: 50
+    tags: [credential-access, telnet, network-device]
+    mitre: [T1110.001]
+    response:
+      - Correlate with SNMP probes from the same source.
+    decoys: [switch, router]
+    match:
+      event_type: telnet.login_failed
+
+  - id: IOT-1207
+    name: Network device CLI login accepted
+    description: >-
+      The switch/router telnet CLI accepted a credential. From here the attacker
+      can change VLANs, mirror ports or reroute the segment.
+    severity: critical
+    score: 97
+    tags: [credential-access, network-device, telnet, initial-access]
+    mitre: [T1078, T1059]
+    response:
+      - Replay the session and list every command attempted.
+      - Rotate the device credential; check whether the same pair worked elsewhere.
+    decoys: [switch, router]
+    match:
+      event_type: telnet.login
+
+  # ---------------------------------------------------------------------------
+  # 13xx - OT / industrial
+  # ---------------------------------------------------------------------------
+  - id: IOT-1301
+    name: Modbus write to coil or register
+    description: >-
+      Function code 5/6/15/16 against the PLC. Read-only polling is normal in a
+      plant; a write is a process-manipulation attempt.
+    severity: critical
+    score: 95
+    tags: [ot, modbus, process-manipulation, ics]
+    mitre: [T0836, T0855]
+    response:
+      - Escalate to the OT owner; a real write here could stop a process.
+      - Preserve unit id, register and value from the evidence field.
+    decoys: [conpot]
+    match:
+      service: modbus
+      any_of:
+        - message_regex: '(write|coil|register\s+write|fn\s*(5|6|15|16)\b)'
+        - event_type: write
+
+  - id: IOT-1302
+    name: PLC stop or cold/warm restart
+    description: >-
+      S7comm/Modbus request that would halt the controller. This is the
+      highest-impact action available on the plant network.
+    severity: critical
+    score: 98
+    tags: [ot, ics, availability, sabotage]
+    mitre: [T0816, T0831]
+    response:
+      - Immediate escalation; record source MAC and switch port if possible.
+    decoys: [conpot]
+    match:
+      any_of:
+        - message_regex: '(plc\s*stop|cpu\s*stop|stop\s+cpu|cold\s*start|warm\s*start)'
+        - command_regex: '(stop|halt|restart)'
+
+  - id: IOT-1303
+    name: S7comm engineering interaction
+    description: >-
+      S7 communication beyond a bare connect: block read/write or CPU info.
+      Typical of Snap7/PlcScan tooling.
+    severity: high
+    score: 82
+    tags: [ot, s7comm, engineering]
+    mitre: [T0846, T0888]
+    response:
+      - Identify the tooling from the request payload and source port.
+    decoys: [conpot]
+    match:
+      service: s7comm
+
+  - id: IOT-1304
+    name: OT protocol enumeration
+    description: >-
+      Repeated requests across Modbus/S7/SNMP inside one minute: a plant
+      discovery sweep (plcscan, nmap modbus-discover, snmpwalk).
+    severity: medium
+    score: 64
+    tags: [ot, discovery, scanning]
+    mitre: [T0846, T1046]
+    response:
+      - Confirm no engineering workstation is running an unannounced scan.
+    decoys: [conpot]
+    match:
+      min_score: 20
+    threshold:
+      count: 6
+      window_s: 60
+      group_by: src_ip
+
+  # ---------------------------------------------------------------------------
+  # 14xx - MQTT / IoT gateway
+  # ---------------------------------------------------------------------------
+  - id: IOT-1401
+    name: Anonymous MQTT client connected
+    description: >-
+      A client reached the plant broker without credentials. Anyone on the VLAN
+      can then read sensor telemetry and publish commands.
+    severity: medium
+    score: 45
+    tags: [mqtt, iot, misconfiguration, discovery]
+    mitre: [T1078, T1046]
+    response:
+      - Correlate with the client id; scanners reuse one id per tool.
+    decoys: [mosquitto]
+    match:
+      event_type: mqtt.connect
+
+  - id: IOT-1402
+    name: MQTT wildcard subscription
+    description: >-
+      A subscription to '#' or 'plant/#' harvests the whole topic tree,
+      including command topics that accept arbitrary payloads.
+    severity: high
+    score: 76
+    tags: [mqtt, collection, iot]
+    mitre: [T0802, T1530]
+    response:
+      - Add the client id to the broker deny list on the real plant broker.
+    decoys: [mosquitto]
+    match:
+      message_regex: '(subscribe|sub).*(#|\+)'
+
+  # ---------------------------------------------------------------------------
+  # 9xxx - payload, post-exploitation, malware
+  # ---------------------------------------------------------------------------
+  - id: IOT-9001
+    name: Malware payload download over shell
+    description: >-
+      wget/curl/tftp fetched a file inside the decoy shell. Only the URL and
+      SHA-256 are kept; the file is never executed or re-uploaded.
+    severity: critical
+    score: 97
+    tags: [malware, payload, dropper, ioc]
+    mitre: [T1105, T1587.001]
+    response:
+      - Push the URL/hash to the EDR/IOC feed immediately.
+      - Block the hosting address at the perimeter.
+    decoys: [cowrie]
+    match:
+      event_type: file.download
+
+  - id: IOT-9002
+    name: Botnet loader command
+    description: >-
+      Mirai/Gafgyt-style strings or /dev/tcp reverse shells in a captured
+      command line.
+    severity: critical
+    score: 98
+    tags: [malware, botnet, mirai, execution]
+    mitre: [T1059.004, T1105]
+    response:
+      - Treat the source as an active botnet node.
+    decoys: [cowrie, switch, router, camera]
+    match:
+      command_regex: '(mirai|gafgyt|tsunami|/dev/tcp/|busybox\s+wget|nc\s+-e|ncat\s+-e)'
+
+  - id: IOT-9003
+    name: Dropper staging in /tmp
+    description: >-
+      chmod +x, base64 decode or a write into /tmp right after download: the
+      classic second step of an IoT dropper.
+    severity: high
+    score: 88
+    tags: [malware, staging, execution]
+    mitre: [T1027, T1222.002, T1059.004]
+    response:
+      - Reconstruct the full command sequence from the session replay.
+    decoys: [cowrie]
+    match:
+      command_regex: '(chmod\s+\+?x|base64\s+-d|tftp\s+-g|cd\s+/tmp|>\s*/tmp/|tar\s+-x)'
+
+  - id: IOT-9004
+    name: Persistence attempt
+    description: >-
+      Cron, rc.local, systemd unit or authorized_keys modification captured in
+      a shell session.
+    severity: critical
+    score: 94
+    tags: [persistence, execution, iot]
+    mitre: [T1053.003, T1098.004, T1543.002]
+    response:
+      - Record the exact persistence path; it is reused across the fleet.
+    decoys: [cowrie]
+    match:
+      command_regex: '(crontab|/etc/rc\.local|systemctl\s+enable|authorized_keys|/etc/init\.d)'
+
+  - id: IOT-9005
+    name: Credential and secret harvesting
+    description: >-
+      Reading /etc/shadow, /etc/passwd, SSH keys or vendor config files: the
+      attacker is collecting credentials for lateral movement.
+    severity: high
+    score: 84
+    tags: [collection, credential-access, discovery]
+    mitre: [T1003.008, T1552.001, T1552.004]
+    response:
+      - Rotate any credential the decoy pretended to hold.
+    decoys: [cowrie]
+    match:
+      command_regex: '(cat\s+/etc/(shadow|passwd)|\.ssh/|id_rsa|config\.bin|nvram\s+get)'
+
+  - id: IOT-9006
+    name: Lateral movement tooling
+    description: >-
+      netcat, ssh, telnet or scp invoked from the decoy shell. The attacker is
+      pivoting toward another lab host.
+    severity: high
+    score: 89
+    tags: [lateral-movement, pivoting, execution]
+    mitre: [T1021, T1570]
+    response:
+      - Check the destination in the evidence; it is a real lab address.
+      - Confirm the decoy cannot actually reach it (egress is dropped).
+    decoys: [cowrie]
+    match:
+      command_regex: '(\bnc\s|\bncat\s|\bssh\s|\btelnet\s|\bscp\s|\bsocat\s)'
+
+  - id: IOT-9007
+    name: Outbound data transfer attempt
+    description: >-
+      curl/wget POST or a base64 pipe out of the decoy: exfiltration or C2
+      beaconing. Blocked by the firewall, recorded here.
+    severity: high
+    score: 87
+    tags: [exfiltration, c2, command-and-control]
+    mitre: [T1041, T1071.001]
+    response:
+      - Add the destination to the egress deny list and the IOC feed.
+    decoys: [cowrie]
+    match:
+      command_regex: '(curl\s+[^|]*(-d|--data|-X\s*POST)|wget\s+[^|]*--post|nc\s+[^|]*<)'
+
+  - id: IOT-9008
+    name: Destructive command
+    description: >-
+      rm -rf /, dd to a device, mkfs or a shutdown. On a real device this ends
+      the service; here it is recorded and the session continues.
+    severity: critical
+    score: 96
+    tags: [impact, sabotage, availability]
+    mitre: [T1485, T1561, T1529]
+    response:
+      - Escalate immediately; the actor intends to brick devices.
+    decoys: [cowrie, switch, router]
+    match:
+      command_regex: '(rm\s+-rf\s+/(\s|$)|dd\s+if=|mkfs\.|shutdown\s+-|reboot\s*$)'

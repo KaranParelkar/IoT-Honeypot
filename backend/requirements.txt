@@ -1,0 +1,8 @@
+# Runtime dependencies: collector + rules + API + local-LLM client.
+# Deliberately small. SQLite is the stdlib driver, so there is no ORM
+# migration surface between the collector thread and the API readers.
+# fastapi is pinned: 0.116-0.165 ship a telemetry middleware that raises
+# TypeError on every request in this environment.
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+PyYAML==6.0.2

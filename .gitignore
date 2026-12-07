@@ -1,0 +1,39 @@
+# Secrets / local config
+.env
+.env.*
+!.env.example
+
+# Honeypot runtime data (events, captured artefacts, sqlite, host keys)
+data/
+!data/.gitkeep
+
+# Captured "malware": never commit, never execute
+*.bin
+*.elf
+*.exe
+*.sh.download
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+htmlcov/
+.coverage
+
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# Logs and editor noise
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

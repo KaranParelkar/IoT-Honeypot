@@ -1,0 +1,21 @@
+[Unit]
+Description=IoT Honeypot decoy isolation firewall
+Documentation=file:///opt/iot-honeypot/infra/firewall/honeypot-fw.sh
+# DOCKER-USER only exists once dockerd is up; Docker may recreate its chains on
+# restart, so this must run after every docker start.
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=ENV_FILE=/opt/iot-honeypot/.env
+ExecStart=/usr/local/sbin/honeypot-fw.sh
+ExecStop=/usr/local/sbin/honeypot-fw.sh --teardown
+# Never leave the host firewalled-but-broken silently
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

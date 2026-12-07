@@ -1,0 +1,526 @@
+# =============================================================================
+# IoT Honeypot - Team Daemon
+# Phase 0: networks, data mounts and the isolation proof.
+# Phase 1: the four decoys (cowrie, conpot, mosquitto + sensor fleet, opencanary).
+#
+# Isolation model (see README "Networking decisions"):
+#   * decoy-net is a NORMAL bridge, NOT internal:true. Current Docker silently
+#     fails to wire published ports on internal networks (moby#53256, #53960),
+#     so the decoys could never be reached. Egress from decoy-net is dropped in
+#     the host firewall instead (infra/firewall/honeypot-fw.sh), which is a
+#     stronger guarantee because it is enforced outside the container namespace.
+#   * backend-net is a normal bridge; backend containers may reach the internet.
+#   * No container is attached to both networks. Decoys share only /data/logs.
+#
+# Every decoy is attached to decoy-net only, runs read-only with all capabilities
+# dropped, and can write to exactly one directory: its own under data/logs/.
+# =============================================================================
+name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# Hardening every decoy inherits. Anything a decoy needs on top of this
+# (OpenCanary binds port 80 before dropping privileges) is explicit per service.
+x-decoy-base: &decoy-base
+  profiles: ["core"]
+  restart: unless-stopped
+  networks:
+    - decoy-net
+  depends_on:
+    log-init:
+      condition: service_completed_successfully
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  logging: *default-logging
+  pids_limit: 256
+  tmpfs:
+    - /tmp
+
+services:
+  # ---------------------------------------------------------------------------
+  # One-shot: create each decoy's log directory with the uid it actually runs
+  # as, so a read-only decoy never needs write access anywhere else. Idempotent,
+  # runs before the decoys on every `up`.
+  # ---------------------------------------------------------------------------
+  log-init:
+    profiles: ["core"]
+    image: ${ALPINE_IMAGE:-alpine:3.22}
+    restart: "no"
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for spec in cowrie:999 conpot:1000 opencanary:65534 mosquitto:1883 mqtt:1000 netdevice:1000; do
+          dir=$${spec%%:*}
+          uid=$${spec#*:}
+          mkdir -p "/data/logs/$$dir"
+          # Owner = the decoy's own uid (it writes here). Group = the API uid
+          # 10001 (it only reads). Without the shared group the collector could
+          # not open a directory that is chmod 0750 by its owner.
+          chown "$$uid:10001" "/data/logs/$$dir"
+          chmod 0750 "/data/logs/$$dir"
+        done
+        # Pre-create each decoy log file world-writable. Decoys that start as
+        # root and drop privileges (OpenCanary -> nobody) create the file on
+        # first start as root; on later restarts the drop then cannot append.
+        # An existing 0666 file is writable by every uid involved.
+        for f in cowrie/cowrie.json conpot/conpot.json conpot/conpot.log \
+                 opencanary/opencanary.log mosquitto/mosquitto.log \
+                 mqtt/messages.jsonl netdevice/camera.jsonl \
+                 netdevice/switch.jsonl netdevice/router.jsonl; do
+          mkdir -p "/data/logs/$${f%/*}"
+          touch "/data/logs/$$f"
+          chmod 0666 "/data/logs/$$f"
+        done
+        # OpenCanary starts as root with cap_drop ALL (so no DAC_OVERRIDE) and
+        # only then drops to nobody. A 0750 directory owned by nobody is not
+        # traversable for that root phase, so its own directory stays open.
+        chmod 0777 /data/logs/opencanary
+        # Anything a decoy wrote itself must stay readable by the collector.
+        find /data/logs -type f -exec chmod a+rw {} + 2>/dev/null || true
+        umask 0022
+        mkdir -p /data/db
+        chown 10001:10001 /data/db
+        chmod 0770 /data/db
+        echo "decoy log directories and sqlite directory ready"
+    volumes:
+      - ${DATA_DIR:-./data}/logs:/data/logs
+      - ${DATA_DIR:-./data}/db:/data/db
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Isolation proof: proves decoy-net has no egress and cannot reach host
+  # services. Run after the host firewall is applied:
+  #   docker compose --profile tools run --rm netcheck
+  # ---------------------------------------------------------------------------
+  netcheck:
+    profiles: ["tools"]
+    image: ${ALPINE_IMAGE:-alpine:3.22}
+    command: ["/bin/sh", "/opt/netcheck/netcheck.sh"]
+    environment:
+      DECOY_GATEWAY: ${DECOY_GATEWAY:-172.31.240.1}
+      DECOY_NET_SUBNET: ${DECOY_NET_SUBNET:-172.31.240.0/24}
+      LAN_TEST_TARGET: ${LAN_TEST_TARGET:-}
+      LAN_TEST_PORT: ${LAN_TEST_PORT:-22}
+      OLLAMA_PORT: ${PORT_OLLAMA:-11434}
+    volumes:
+      - ./infra/netcheck/netcheck.sh:/opt/netcheck/netcheck.sh:ro
+    networks:
+      - decoy-net
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Cowrie - persona "ipcam-gw-04": SSH + Telnet on a cheap ARM camera gateway.
+  # Telnet is the gap the field data showed (heavy 23/tcp scanning, nothing
+  # listening). Container listens on 2222/2223 as the unprivileged cowrie user
+  # (uid 999); host ports 22/23 are published.
+  # ---------------------------------------------------------------------------
+  decoy-cowrie:
+    <<: *decoy-base
+    image: ${COWRIE_IMAGE:-cowrie/cowrie:3.1.10}
+    container_name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}-cowrie
+    hostname: ipcam-gw-04
+    # Vendor MAC (Hikvision OUI) + fixed address: recon reports a real NVR, not
+    # a Docker container. Must match backend/app/personas.py.
+    mac_address: "${DECOY_MAC_COWRIE:-bc:ad:28:6c:1e:04}"
+    user: "999:999"
+    # Native 22/23 on the decoy's own ip (.11), so nmap of the deception subnet
+    # sees an NVR with SSH *and* Telnet, not remapped host ports.
+    cap_add:
+      - NET_BIND_SERVICE
+    ports:
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_SSH:-22}:22"
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_TELNET:-23}:23"
+    volumes:
+      - ./decoys/cowrie/etc/cowrie.cfg:/cowrie/cowrie-git/etc/cowrie.cfg:ro
+      - ./decoys/cowrie/etc/userdb.txt:/cowrie/cowrie-git/etc/userdb.txt:ro
+      - ${DATA_DIR:-./data}/logs/cowrie:/data/logs/cowrie
+      # Host keys, state, tty logs and downloads. A volume (not a tmpfs) keeps
+      # the fake host identity stable across restarts.
+      - cowrie-state:/cowrie/cowrie-git/var
+    networks:
+      decoy-net:
+        ipv4_address: ${DECOY_IP_COWRIE:-172.31.240.11}
+    healthcheck:
+      # The image is distroless: no shell, but it does ship this interpreter.
+      test: ["CMD", "/cowrie/cowrie-env/bin/python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 22), 3).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    mem_limit: 256m
+    cpus: 0.50
+
+  # ---------------------------------------------------------------------------
+  # Conpot 1.0.0 - PLC/HMI decoy: Modbus 502, S7 102, SNMP 161/udp.
+  # Built from the pinned v1.0.0 tag (decoys/conpot/Dockerfile).
+  # ---------------------------------------------------------------------------
+  decoy-conpot:
+    <<: *decoy-base
+    build:
+      context: ./decoys/conpot
+      args:
+        CONPOT_VERSION: ${CONPOT_VERSION:-1.0.0}
+    image: iot-honeypot/conpot:${CONPOT_VERSION:-1.0.0}
+    container_name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}-conpot
+    hostname: conpot-hmi-01
+    mac_address: "${DECOY_MAC_CONPOT:-00:1b:1b:7d:51:0a}"
+    user: "1000:1000"
+    # Conpot's CLI refuses to start without both --template and --config, so
+    # the template stays overridable here (CONPOT_TEMPLATE in .env).
+    command:
+      - "--template"
+      - "${CONPOT_TEMPLATE:-default}"
+      - "--config"
+      - "/opt/conpot/conpot.cfg"
+      - "--logfile"
+      - "/data/logs/conpot/conpot.log"
+      - "--temp_dir"
+      - "/tmp"
+    # Native OT ports on the PLC's own ip (.21): Modbus 502, S7comm 102,
+    # SNMP 161/udp, HTTP 80 - what a real Siemens HMI exposes.
+    cap_add:
+      - NET_BIND_SERVICE
+    ports:
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_MODBUS:-502}:502"
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_S7:-102}:102"
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_SNMP:-161}:161/udp"
+    volumes:
+      - ${DATA_DIR:-./data}/logs/conpot:/data/logs/conpot
+      # Conpot 1.0.0 copies its fake FTP filesystem into the package tests/data
+      # dir at startup. A volume is writable even with a read-only rootfs and
+      # is populated from the image on first use, so the template stays intact.
+      - conpot-fs:/usr/local/lib/python3.14/site-packages/conpot/tests/data/data_temp_fs
+    networks:
+      decoy-net:
+        ipv4_address: ${DECOY_IP_CONPOT:-172.31.240.21}
+    mem_limit: 384m
+    cpus: 0.50
+
+  # ---------------------------------------------------------------------------
+  # Mosquitto - anonymous MQTT broker, the "sensor gateway" of the plant.
+  # connection_messages puts the client IP in the broker log.
+  # ---------------------------------------------------------------------------
+  decoy-mosquitto:
+    <<: *decoy-base
+    image: ${MOSQUITTO_IMAGE:-eclipse-mosquitto:2.0.23}
+    container_name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}-mosquitto
+    hostname: mqtt-gw-01
+    mac_address: "${DECOY_MAC_MOSQUITTO:-00:90:e8:2c:73:18}"
+    # Start unprivileged: with cap_drop ALL the daemon has no CAP_SETUID and
+    # could not drop to the mosquitto user itself. 1883 needs no privilege.
+    user: "1883:1883"
+    ports:
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_MQTT:-1883}:1883"
+    volumes:
+      - ./decoys/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ${DATA_DIR:-./data}/logs/mosquitto:/data/logs/mosquitto
+    networks:
+      decoy-net:
+        ipv4_address: ${DECOY_IP_MOSQUITTO:-172.31.240.31}
+    # The image entrypoint chowns /mosquitto/data and /mosquitto/log when it
+    # starts as root, which fails on a read-only layer. tmpfs keeps it writable
+    # without giving the decoy a writable image.
+    tmpfs:
+      - /tmp
+      - /mosquitto/data
+      - /mosquitto/log
+    healthcheck:
+      # $$ escapes Compose interpolation: the container gets "$SYS/...".
+      test: ["CMD", "mosquitto_sub", "-h", "127.0.0.1", "-t", "$$SYS/broker/uptime", "-C", "1", "-W", "3"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    mem_limit: 128m
+    cpus: 0.25
+
+  # ---------------------------------------------------------------------------
+  # Sensor fleet: publishes retained, believable telemetry and mirrors every
+  # observed message to messages.jsonl (stock Mosquitto has no JSON log).
+  # ---------------------------------------------------------------------------
+  decoy-mqtt-fleet:
+    <<: *decoy-base
+    build:
+      context: ./decoys/mqtt
+    image: iot-honeypot/mqtt-fleet:1.0.0
+    container_name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}-mqtt-fleet
+    user: "1000:1000"
+    mac_address: "${DECOY_MAC_FLEET:-24:0a:c4:1b:6e:52}"
+    depends_on:
+      log-init:
+        condition: service_completed_successfully
+      decoy-mosquitto:
+        condition: service_started
+    environment:
+      MQTT_HOST: decoy-mosquitto
+      MQTT_PORT: "1883"
+      MQTT_SENSOR_INTERVAL_S: ${MQTT_SENSOR_INTERVAL_S:-20}
+      MQTT_SENSOR_COUNT: ${MQTT_SENSOR_COUNT:-12}
+      MQTT_LOG_DIR: /data/logs/mqtt
+    volumes:
+      - ${DATA_DIR:-./data}/logs/mqtt:/data/logs/mqtt
+    networks:
+      decoy-net:
+        ipv4_address: ${DECOY_IP_FLEET:-172.31.240.32}
+    mem_limit: 128m
+    cpus: 0.25
+
+  # ---------------------------------------------------------------------------
+  # OpenCanary - fake camera/router admin surface: FTP 21, HTTP 80, proxy 8080.
+  # Starts as root because it must bind port 80, then drops to nobody itself;
+  # that needs SETUID/SETGID in addition to NET_BIND_SERVICE.
+  # ---------------------------------------------------------------------------
+  decoy-opencanary:
+    <<: *decoy-base
+    image: ${OPENCANARY_IMAGE:-thinkst/opencanary:0.9.10}
+    container_name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}-opencanary
+    hostname: camera-gw-01
+    mac_address: "${DECOY_MAC_OPENCANARY:-3c:ef:8c:4a:09:17}"
+    ports:
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_FTP:-21}:21"
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_HTTP:-80}:80"
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_HTTP_ALT:-8080}:8080"
+    cap_add:
+      - NET_BIND_SERVICE
+      - SETUID
+      - SETGID
+    volumes:
+      # Standard path, world-readable: OpenCanary drops to nobody before it
+      # loads its config, and /root (0700) is unreadable for that uid.
+      - ./decoys/opencanary/opencanary.conf:/etc/opencanaryd/opencanary.conf:ro
+      - ${DATA_DIR:-./data}/logs/opencanary:/data/logs/opencanary
+    networks:
+      decoy-net:
+        ipv4_address: ${DECOY_IP_OPENCANARY:-172.31.240.12}
+    tmpfs:
+      - /tmp
+      - /run
+      - /var/tmp
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 80), 3).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    mem_limit: 256m
+    cpus: 0.50
+
+  # ---------------------------------------------------------------------------
+  # Netdevice decoys - one image, three vendor personas. Each instance is a
+  # different device on the wire (own IP, own vendor MAC) which is what makes
+  # an nmap/arp-scan of the deception subnet look like a real plant estate.
+  #
+  # Binds each device's native ports (80/23/554) on its own ip, so it needs no
+  # all: read-only rootfs, cap_drop ALL, non-root uid, no outbound sockets.
+  # ---------------------------------------------------------------------------
+  decoy-camera:
+    <<: *decoy-base
+    build:
+      context: ./decoys/netdevice
+    # One image per persona: three services sharing one tag makes BuildKit
+    # export the same name concurrently and fail with "already exists".
+    image: iot-honeypot/netdevice-camera:1.0.0
+    container_name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}-camera
+    hostname: ipcam-07
+    mac_address: "${DECOY_MAC_CAMERA:-ac:cc:8e:3f:2a:71}"
+    user: "1000:1000"
+    environment:
+      DEVICE_PROFILE: camera
+      DEVICE_HOSTNAME: ipcam-07
+      DEVICE_VENDOR: Axis
+      DEVICE_MODEL: M3045-V
+      DEVICE_FIRMWARE: 9.80.3.5
+      DEVICE_LOG: /data/logs/netdevice/camera.jsonl
+      # Native management ports on the decoy's OWN ip: every device answers 80.
+      DEVICE_HTTP_PORT: "80"
+      DEVICE_RTSP_PORT: "554"
+    # Binding 80/554 as uid 1000 needs exactly this one capability.
+    cap_add:
+      - NET_BIND_SERVICE
+    ports:
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_CAMERA_HTTP:-8001}:80"
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_RTSP:-554}:554"
+    volumes:
+      - ${DATA_DIR:-./data}/logs/netdevice:/data/logs/netdevice
+    networks:
+      decoy-net:
+        ipv4_address: ${DECOY_IP_CAMERA:-172.31.240.13}
+    mem_limit: 96m
+    cpus: 0.25
+
+  decoy-switch:
+    <<: *decoy-base
+    build:
+      context: ./decoys/netdevice
+    image: iot-honeypot/netdevice-switch:1.0.0
+    container_name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}-switch
+    hostname: sw-core-01
+    mac_address: "${DECOY_MAC_SWITCH:-a0:40:a0:8a:44:19}"
+    user: "1000:1000"
+    environment:
+      DEVICE_PROFILE: switch
+      DEVICE_HOSTNAME: sw-core-01
+      DEVICE_VENDOR: NETGEAR
+      DEVICE_MODEL: GS724Tv4
+      DEVICE_FIRMWARE: 6.0.1.20
+      DEVICE_LOG: /data/logs/netdevice/switch.jsonl
+      DEVICE_HTTP_PORT: "80"
+      DEVICE_TELNET_PORT: "23"
+    cap_add:
+      - NET_BIND_SERVICE
+    ports:
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_SWITCH_HTTP:-8002}:80"
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_SWITCH_TELNET:-2223}:23"
+    volumes:
+      - ${DATA_DIR:-./data}/logs/netdevice:/data/logs/netdevice
+    networks:
+      decoy-net:
+        ipv4_address: ${DECOY_IP_SWITCH:-172.31.240.14}
+    mem_limit: 96m
+    cpus: 0.25
+
+  decoy-router:
+    <<: *decoy-base
+    build:
+      context: ./decoys/netdevice
+    image: iot-honeypot/netdevice-router:1.0.0
+    container_name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}-router
+    hostname: rtr-edge-01
+    mac_address: "${DECOY_MAC_ROUTER:-00:1b:54:9e:12:6b}"
+    user: "1000:1000"
+    environment:
+      DEVICE_PROFILE: router
+      DEVICE_HOSTNAME: rtr-edge-01
+      DEVICE_VENDOR: Cisco
+      DEVICE_MODEL: RV340
+      DEVICE_FIRMWARE: 1.0.03.21
+      DEVICE_LOG: /data/logs/netdevice/router.jsonl
+      DEVICE_HTTP_PORT: "80"
+      DEVICE_TELNET_PORT: "23"
+    cap_add:
+      - NET_BIND_SERVICE
+    ports:
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_ROUTER_HTTP:-8003}:80"
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_ROUTER_TELNET:-2224}:23"
+    volumes:
+      - ${DATA_DIR:-./data}/logs/netdevice:/data/logs/netdevice
+    networks:
+      decoy-net:
+        ipv4_address: ${DECOY_IP_ROUTER:-172.31.240.15}
+    mem_limit: 96m
+    cpus: 0.25
+
+  # ---------------------------------------------------------------------------
+  # API + collector + dashboard: one container on backend-net only.
+  #
+  # It reads the decoy logs through the shared log volume (read-only), writes
+  # SQLite in data/db (WAL), and serves three things on port 8000:
+  #   /            the built React dashboard
+  #   /api/*       REST reads (events, attackers, iocs, sessions, health)
+  #   /ws/events   live event stream the Live Feed and Overview consume
+  #
+  # It is NOT on decoy-net: a decoy can never talk to the collector, and the
+  # collector cannot be reached from the decoy subnet's host gateway.
+  # ---------------------------------------------------------------------------
+  api:
+    profiles: ["core"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: iot-honeypot/api:0.3.0
+    container_name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}-api
+    hostname: soc-api
+    restart: unless-stopped
+    user: "10001:10001"
+    depends_on:
+      log-init:
+        condition: service_completed_successfully
+    environment:
+      DB_PATH: /data/db/honeypot.db
+      LOG_DIR: /data/logs
+      STATIC_DIR: /app/static
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DEMO_MODE: ${DEMO_MODE:-false}
+      COLLECTOR_POLL_S: ${COLLECTOR_POLL_S:-1.0}
+      EVENT_RETENTION_DAYS: ${EVENT_RETENTION_DAYS:-30}
+      DECOY_STALE_DEGRADED_S: ${DECOY_STALE_DEGRADED_S:-300}
+      DECOY_STALE_DOWN_S: ${DECOY_STALE_DOWN_S:-1800}
+      RULES_PATH: /app/rules/detections.yml
+      LLM_ENABLED: ${LLM_ENABLED:-true}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:1.5b}
+      OLLAMA_TIMEOUT_S: ${OLLAMA_TIMEOUT_S:-20}
+      LLM_INTERVAL_S: ${LLM_INTERVAL_S:-60}
+      LLM_MIN_SCORE: ${LLM_MIN_SCORE:-40}
+      LLM_WINDOW_MIN: ${LLM_WINDOW_MIN:-60}
+      LLM_MAX_IPS: ${LLM_MAX_IPS:-4}
+      EDR_API_TOKEN: ${EDR_API_TOKEN:-}
+    # The local model runs on the host: reach it without publishing it to
+    # decoy-net (the host firewall also keeps 11434 off the decoy bridge).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${DECOY_BIND_IP:-0.0.0.0}:${PORT_API:-8000}:8000"
+    volumes:
+      - ${DATA_DIR:-./data}/logs:/data/logs:ro
+      - ${DATA_DIR:-./data}/db:/data/db
+      # Rules are mounted (not baked in) so editing detections.yml on the host
+      # hot-reloads the engine within a few seconds - no rebuild, no restart.
+      - ./backend/rules:/app/rules:ro
+    networks:
+      - backend-net
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    logging: *default-logging
+    mem_limit: 512m
+    cpus: 1.00
+
+networks:
+  decoy-net:
+    name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}_decoy-net
+    driver: bridge
+    driver_opts:
+      # Named bridge interface so nftables can drop decoy -> host traffic.
+      com.docker.network.bridge.name: ${DECOY_BRIDGE:-decoy-br0}
+    ipam:
+      config:
+        - subnet: ${DECOY_NET_SUBNET:-172.31.240.0/24}
+
+  backend-net:
+    name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}_backend-net
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: ${BACKEND_BRIDGE:-backend-br0}
+    ipam:
+      config:
+        - subnet: ${BACKEND_NET_SUBNET:-172.31.241.0/24}
+
+volumes:
+  # Cowrie's var/ : host keys, ttylogs, downloads. Never mounted to the host.
+  cowrie-state:
+    name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}_cowrie-state
+  # Writable scratch for Conpot's packaged fake FTP filesystem.
+  conpot-fs:
+    name: ${COMPOSE_PROJECT_NAME:-iot-honeypot}_conpot-fs

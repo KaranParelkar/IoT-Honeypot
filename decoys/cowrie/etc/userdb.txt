@@ -1,0 +1,20 @@
+# Cowrie userdb - credentials this decoy accepts.
+#
+# Format: username:x:password   (field 2 is unused)
+#   *  = any            !pass = explicitly deny        /re/ = regex
+#
+# Deliberately a short list of classic IoT/camera defaults instead of a blanket
+# "*:x:*": a successful login should be a real signal, and the password an
+# attacker tries is itself an IOC. The demo script (scripts/attack_demo.sh)
+# uses admin/admin and root/vizxv.
+admin:x:admin
+admin:x:12345
+admin:x:password
+admin:x:system
+root:x:vizxv
+root:x:123456
+root:x:xc3511
+root:x:hi3518
+service:x:service
+support:x:support
+default:x:default

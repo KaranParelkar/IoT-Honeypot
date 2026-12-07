@@ -1,0 +1,2 @@
+# paho-mqtt 2.x - pinned; the 2.0 release changed the client constructor.
+paho-mqtt==2.1.0

@@ -1,0 +1,42 @@
+# =============================================================================
+# IoT Honeypot - host ingress policy (nftables)
+#
+# Loaded by infra/firewall/honeypot-fw.sh, which substitutes the
+# __PLACEHOLDER__ tokens from .env. Do not load this file unmodified.
+#
+# It only adds a `honeypot` table; it never flushes the ruleset, so Docker's
+# own tables are untouched.
+# =============================================================================
+table inet honeypot {
+	# Networks permitted to reach decoy ports, the API/dashboard and admin SSH.
+	set lab_nets {
+		type ipv4_addr
+		flags interval
+		elements = { __LAB_CIDR__ }
+	}
+
+	chain input {
+		type filter hook input priority 10; policy accept;
+
+		# A decoy must never reach ANY host service: gateway sshd, the API,
+		# Ollama, the Docker socket proxy. This traffic arrives on the bridge
+		# interface as INPUT, so the FORWARD-chain egress drop cannot see it.
+		iifname "__DECOY_BRIDGE__" drop
+
+		ct state established,related accept
+		iifname "lo" accept
+
+		# Honeypot surface: lab only. Everything else is a silent drop so the
+		# host never presents an admin surface to the internet.
+		tcp dport { __DECOY_TCP_PORTS__ } ip saddr != @lab_nets drop
+		udp dport { __DECOY_UDP_PORTS__ } ip saddr != @lab_nets drop
+		tcp dport { __API_PORT__ } ip saddr != @lab_nets drop
+
+		# Admin SSH (moved off 22) - management networks only. honeypot-fw.sh
+		# refuses to load this table while your own session is outside lab_nets.
+		tcp dport __MGMT_SSH_PORT__ ip saddr != @lab_nets drop
+
+		# Ollama: backend containers only (never the decoy network, never LAN).
+		tcp dport __OLLAMA_PORT__ ip saddr != __BACKEND_NET_SUBNET__ drop
+	}
+}
